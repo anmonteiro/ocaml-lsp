@@ -69,7 +69,7 @@ let%expect_test "can reject invalid rename request" =
   [%expect {| null |}]
 ;;
 
-let%expect_test "prepare rename leaks a lexer error on an astral character" =
+let%expect_test "prepare rename reports a mode failure on an astral character" =
   run "😀" (fun client ->
     let* result =
       Fiber.collect_errors (fun () ->
@@ -84,20 +84,10 @@ let%expect_test "prepare rename leaks a lexer error on an astral character" =
     | Ok response ->
       print_prepare_rename response;
       Fiber.return ());
-  [%expect
-    {|
-    {
-      "data": {
-        "exn": "Ocaml_preprocess.Lexer_raw.Error(_, _)",
-        "backtrace": "<censored>"
-      },
-      "code": -32603,
-      "message": "uncaught exception"
-    }
-    |}]
+  [%expect {| { "code": -32803, "message": "prepare rename failed for modes: legacy" } |}]
 ;;
 
-let%expect_test "prepare rename leaks Not_found on an incomplete local module" =
+let%expect_test "prepare rename reports failure on an incomplete local module" =
   run "let module X" (fun client ->
     Fiber.collect_errors (fun () ->
       prepare_rename client (Position.create ~line:0 ~character:12))
@@ -110,14 +100,7 @@ let%expect_test "prepare rename leaks Not_found on an incomplete local module" =
     | Ok response ->
       print_prepare_rename response;
       Fiber.return ());
-  [%expect
-    {|
-    {
-      "data": { "exn": "Not_found", "backtrace": "<censored>" },
-      "code": -32603,
-      "message": "uncaught exception"
-    }
-    |}]
+  [%expect {| { "code": -32803, "message": "prepare rename failed for modes: legacy" } |}]
 ;;
 
 let%expect_test "rename deduplicates edits for an incomplete binding" =
@@ -793,6 +776,16 @@ let%expect_test "rename does not retain the Merlin configuration process after c
              ~text:"let result = Lib.value\n"
          in
          let textDocument = TextDocumentIdentifier.create ~uri:(uri "lib.ml") in
+         (* Configuration is loaded lazily, so query before checking its lifetime. *)
+         let* _ =
+           Client.request
+             client
+             (TextDocumentHover
+                (HoverParams.create
+                   ~textDocument
+                   ~position:(Position.create ~line:0 ~character:5)
+                   ()))
+         in
          let rec rename_times = function
            | 0 -> Fiber.return ()
            | n ->

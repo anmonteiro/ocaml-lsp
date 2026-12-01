@@ -190,6 +190,7 @@ let%expect_test "start/stop" =
             "diagnostic_promotions": true,
             "handleHoverExtended": true,
             "handleMerlinCallCompatible": true,
+            "handleMerlinConfigurations": true,
             "handleTypeEnclosing": true,
             "handleGetDocumentation": true,
             "handleConstruct": true,
