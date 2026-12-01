@@ -374,6 +374,18 @@ let extract_related_errors uri raw_message =
   | _ -> raw_message, None
 ;;
 
+let clamp_range_to_source source ({ Range.start; end_ } as range : Range.t) =
+  match source with
+  | None -> range
+  | Some source ->
+    let clamp position =
+      let offset = Msource.get_offset source (Position.logical position) in
+      let (`Logical (line, character)) = Msource.get_logical source offset in
+      Position.of_logical ~line ~character
+    in
+    Range.create ~start:(clamp start) ~end_:(clamp end_)
+;;
+
 let first_n_lines_of_range (range : Range.t) n =
   if range.end_.line - range.start.line < n
   then range
@@ -383,12 +395,12 @@ let first_n_lines_of_range (range : Range.t) n =
     Range.create ~start ~end_)
 ;;
 
-let error_to_diagnostics ~diagnostics ~merlin error =
+let error_to_diagnostics ~diagnostics ~merlin ~source error =
   let doc = Document.Merlin.to_doc merlin in
   let create_diagnostic = Diagnostic.create ~source:ocamllsp_source in
   let uri = Document.uri doc |> Source_path.uri in
   let loc = Loc.loc_of_report error in
-  let original_range = Range.of_loc loc in
+  let original_range = Range.of_loc loc |> clamp_range_to_source source in
   let range =
     if diagnostics.shorten_merlin_diagnostics
     then first_n_lines_of_range original_range 1
@@ -412,7 +424,7 @@ let error_to_diagnostics ~diagnostics ~merlin error =
          , Some
              (List.map error.sub ~f:(fun (sub : Loc.msg) ->
                 let location =
-                  let range = Range.of_loc sub.loc in
+                  let range = Range.of_loc sub.loc |> clamp_range_to_source source in
                   Location.create ~range ~uri
                 in
                 let message = make_message Loc.print_sub_msg sub in
@@ -530,7 +542,17 @@ let merlin_diagnostics diagnostics merlin ~generation =
         "Merlin diagnostics configuration lookup failed"
         [ "errors", `List (List.map errors ~f:(fun error -> `String error)) ]);
     let current = merlin_generation_is_current diagnostics uri generation in
-    if current then set diagnostics (`Merlin (uri, []));
+    if current
+    then (
+      let errors =
+        List.map errors ~f:(fun message ->
+          create_diagnostic
+            ~range:Lsp.Range.first_line
+            ~message:(`String message)
+            ~severity:DiagnosticSeverity.Error
+            ())
+      in
+      set diagnostics (`Merlin (uri, errors)));
     Fiber.return current
   | Ok { configurations; _ } ->
     let command =
@@ -542,6 +564,24 @@ let merlin_diagnostics diagnostics merlin ~generation =
         merlin
         ~configurations
         (fun _ pipeline ->
+           let source =
+             let { Mconfig.ocaml = { pp; ppx; _ }
+                 ; merlin = { reader; extension_to_reader; _ }
+                 ; query = { filename; _ }
+                 }
+               =
+               Mpipeline.input_config pipeline
+             in
+             let has_reader =
+               (not (List.is_empty reader))
+               || List.exists extension_to_reader ~f:(fun (suffix, _) ->
+                 Filename.check_suffix filename suffix)
+             in
+             (* Generated locations need not fit within the original document. *)
+             match pp, ppx, has_reader with
+             | None, [], false -> Some (Document.Merlin.source merlin)
+             | _ -> None
+           in
            match Query_commands.dispatch pipeline command with
            | exception Merlin_extend.Extend_main.Handshake.Error error ->
              let message =
@@ -553,12 +593,12 @@ let merlin_diagnostics diagnostics merlin ~generation =
              [ create_diagnostic ~range:Lsp.Range.first_line ~message () ]
            | errors ->
              let merlin_diagnostics =
-               List.rev_map errors ~f:(error_to_diagnostics ~diagnostics ~merlin)
+               List.rev_map errors ~f:(error_to_diagnostics ~diagnostics ~merlin ~source)
              in
              let holes_as_err_diags =
                Query_commands.dispatch pipeline Holes
                |> List.rev_map ~f:(fun (loc, typ) ->
-                 let range = Range.of_loc loc in
+                 let range = Range.of_loc loc |> clamp_range_to_source source in
                  let severity = DiagnosticSeverity.Error in
                  let message =
                    "This typed hole should be replaced with an expression of type " ^ typ
