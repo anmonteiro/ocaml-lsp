@@ -87,7 +87,7 @@ let%expect_test "prepare rename reports a mode failure on an astral character" =
   [%expect {| { "code": -32803, "message": "prepare rename failed for modes: legacy" } |}]
 ;;
 
-let%expect_test "prepare rename leaks Not_found on an incomplete local module" =
+let%expect_test "prepare rename reports failure on an incomplete local module" =
   run "let module X" (fun client ->
     Fiber.collect_errors (fun () ->
       prepare_rename client (Position.create ~line:0 ~character:12))
@@ -100,14 +100,7 @@ let%expect_test "prepare rename leaks Not_found on an incomplete local module" =
     | Ok response ->
       print_prepare_rename response;
       Fiber.return ());
-  [%expect
-    {|
-    {
-      "data": { "exn": "Not_found", "backtrace": "<censored>" },
-      "code": -32603,
-      "message": "uncaught exception"
-    }
-    |}]
+  [%expect {| { "code": -32803, "message": "prepare rename failed for modes: legacy" } |}]
 ;;
 
 let%expect_test "rename deduplicates edits for an incomplete binding" =
@@ -460,7 +453,7 @@ let%expect_test "rename a symbol across open and closed files" =
   Unix.close stderr;
   [%expect
     {|
-    lib.ml (version null)
+    lib.ml (version 7)
     {
       "newText": "renamed",
       "range": {
@@ -783,6 +776,16 @@ let%expect_test "rename does not retain the Merlin configuration process after c
              ~text:"let result = Lib.value\n"
          in
          let textDocument = TextDocumentIdentifier.create ~uri:(uri "lib.ml") in
+         (* Configuration is loaded lazily, so query before checking its lifetime. *)
+         let* _ =
+           Client.request
+             client
+             (TextDocumentHover
+                (HoverParams.create
+                   ~textDocument
+                   ~position:(Position.create ~line:0 ~character:5)
+                   ()))
+         in
          let rec rename_times = function
            | 0 -> Fiber.return ()
            | n ->
