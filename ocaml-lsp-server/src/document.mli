@@ -140,13 +140,6 @@ module Merlin : sig
     -> 'a Query_protocol.t
     -> 'a configured_result Merlin_dot_protocol.Nonempty_list.t Fiber.t
 
-  val doc_comment
-    :  ?name:string
-    -> t
-    -> Msource.position
-    -> (* doc string *)
-    string option Fiber.t
-
   val syntax_doc
     :  Mpipeline.t
     -> Msource.position

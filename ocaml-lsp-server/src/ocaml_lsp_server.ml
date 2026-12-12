@@ -763,13 +763,7 @@ let on_request
            in
            (match Document.kind doc with
             | `Other -> Fiber.return ci
-            | `Merlin doc ->
-              Compl.resolve
-                doc
-                ci
-                resolve
-                (Document.Merlin.doc_comment ~name:"completion-resolve")
-                ~markdown))
+            | `Merlin doc -> Compl.resolve state doc ci resolve ~markdown))
       ()
   | CodeAction params -> Code_actions.compute server params
   | InlayHint params -> later (fun state () -> Inlay_hints.compute state params) ()
