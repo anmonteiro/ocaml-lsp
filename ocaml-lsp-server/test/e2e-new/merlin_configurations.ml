@@ -61,6 +61,22 @@ let has_completion items label =
   List.exists items ~f:(fun (item : CompletionItem.t) -> String.equal item.label label)
 ;;
 
+let code_action_capabilities () =
+  let showDocument = ShowDocumentClientCapabilities.create ~support:true in
+  let window = WindowClientCapabilities.create ~showDocument () in
+  ClientCapabilities.create ~window ()
+;;
+
+let rename client ~position ~newName =
+  let textDocument = TextDocumentIdentifier.create ~uri:Helpers.uri in
+  let+ result =
+    Client.request
+      client
+      (TextDocumentRename (RenameParams.create ~textDocument ~position ~newName ()))
+  in
+  Option.value_exn result
+;;
+
 let print_request_error request =
   let* result = Fiber.collect_errors (fun () -> request) in
   match result with
@@ -710,6 +726,352 @@ let%expect_test "definition unions mode-specific targets" =
     |}]
 ;;
 
+let%expect_test "a generated definition cannot rename unrelated source text" =
+  let source = "let visible = 1\nlet use = generated\nlet other = visible" in
+  Helpers.test ~extra_env:(extra_env "prologue") source (fun client ->
+    let textDocument = TextDocumentIdentifier.create ~uri:Helpers.uri in
+    let position = Position.create ~line:1 ~character:12 in
+    let* prepared =
+      Client.request
+        client
+        (TextDocumentPrepareRename (PrepareRenameParams.create ~textDocument ~position ()))
+    in
+    Printf.printf "prepared: %b\n" (Option.is_some prepared);
+    let* () = print_request_error (rename client ~position ~newName:"bad") in
+    let+ edit =
+      rename client ~position:(Position.create ~line:0 ~character:6) ~newName:"ok"
+    in
+    print_endline (Test.apply_workspace_edit source edit));
+  [%expect
+    {|
+    prepared: false
+    RequestFailed: Cannot rename a generated or stale occurrence
+    let ok = 1
+    let use = generated
+    let other = ok
+    |}]
+;;
+
+let%expect_test "rename requires structural consensus" =
+  Helpers.test
+    ~extra_env:(extra_env "preprocessed")
+    "let value = 1\nlet _ = value"
+    (fun client ->
+       let+ edit =
+         rename
+           client
+           ~position:(Position.create ~line:1 ~character:10)
+           ~newName:"renamed"
+       in
+       let count =
+         Option.value edit.WorkspaceEdit.changes ~default:[]
+         |> List.sum (module Int) ~f:(fun (_, edits) -> List.length edits)
+       in
+       Printf.printf "consensus edits: %d\n" count);
+  Helpers.test
+    ~extra_env:(extra_env "preprocessed")
+    "let value = 1\nOCAML_ON let only = value OCAML_OFF\nlet _ = value"
+    (fun client ->
+       print_request_error
+         (rename
+            client
+            ~position:(Position.create ~line:2 ~character:10)
+            ~newName:"renamed"));
+  [%expect
+    {|
+    consensus edits: 2
+    RequestFailed: The applicable modes produced different rename targets
+    |}]
+;;
+
+let%expect_test "code actions require the same edit in every mode" =
+  let source = "let value = MODE_EXPR" in
+  Helpers.test ~extra_env:(extra_env "preprocessed") source (fun client ->
+    let textDocument = TextDocumentIdentifier.create ~uri:Helpers.uri in
+    let context =
+      CodeActionContext.create
+        ~diagnostics:[]
+        ~only:[ CodeActionKind.Other "type-annotate" ]
+        ()
+    in
+    let range =
+      Range.create
+        ~start:(Position.create ~line:0 ~character:4)
+        ~end_:(Position.create ~line:0 ~character:9)
+    in
+    let+ response =
+      Client.request
+        client
+        (CodeAction (CodeActionParams.create ~textDocument ~range ~context ()))
+    in
+    let count = Option.value response ~default:[] |> List.length in
+    Printf.printf "portable actions: %d\n" count);
+  [%expect {| portable actions: 0 |}]
+;;
+
+let%expect_test "inline actions require consensus even with resolve support" =
+  let resolveSupport = ClientCodeActionResolveOptions.create ~properties:[ "edit" ] in
+  let capabilities = Code_action_resolve.code_action_capabilities resolveSupport in
+  let run label protocol expression =
+    let source = "let value = " ^ expression ^ "\nlet result = value" in
+    Helpers.test ~capabilities ~extra_env:(extra_env protocol) source (fun client ->
+      let range =
+        Code_actions.range ~start_line:0 ~start_character:4 ~end_line:0 ~end_character:9
+      in
+      let* action =
+        Code_action_resolve.request_inline_action client ~uri:Helpers.uri ~range
+      in
+      Printf.printf
+        "%s: %s\n"
+        label
+        (match action with
+         | None -> "none"
+         | Some { edit = None; _ } -> "deferred"
+         | Some { edit = Some _; _ } -> "eager");
+      match action with
+      | None -> Fiber.return ()
+      | Some action ->
+        let+ resolved = Client.request client (CodeActionResolve action) in
+        Test.apply_workspace_edit source (Option.value_exn resolved.edit)
+        |> Printf.printf "%s\n")
+  in
+  run "divergent" "preprocessed" "MODE_EXPR";
+  run "matching" "preprocessed" "1";
+  run "exclusive" "exclusive-preprocessed" "MODE_EXPR";
+  [%expect
+    {|
+    divergent: none
+    matching: eager
+    let value = 1
+    let result = (1)
+    exclusive: deferred
+    let value = MODE_EXPR
+    let result = ("text")
+    |}]
+;;
+
+let%expect_test "deferred inline rejects a file that became shared" =
+  let dir = Test.temp_dir "inline-became-shared" in
+  let marker = Filename.concat dir "shared" in
+  let extra_env =
+    ("FAKE_OCAML_MERLIN_SHARED=" ^ marker) :: extra_env "switching-preprocessed"
+  in
+  let resolveSupport = ClientCodeActionResolveOptions.create ~properties:[ "edit" ] in
+  let capabilities = Code_action_resolve.code_action_capabilities resolveSupport in
+  let source = "let value = MODE_EXPR\nlet result = value" in
+  Helpers.test ~capabilities ~extra_env source (fun client ->
+    let range =
+      Code_actions.range ~start_line:0 ~start_character:4 ~end_line:0 ~end_character:9
+    in
+    let* action =
+      Code_action_resolve.request_inline_action client ~uri:Helpers.uri ~range
+    in
+    let action = Option.value_exn action in
+    Printf.printf "initially deferred: %b\n" (Option.is_none action.edit);
+    Test.write_file marker "";
+    print_request_error (Client.request client (CodeActionResolve action)));
+  [%expect
+    {|
+    initially deferred: true
+    ContentModified: The document changed before the code action was resolved
+    |}]
+;;
+
+let%expect_test "code actions filter diagnostic provenance by wire mode key" =
+  let source = "let f x =\n  let y = 1 in\n  0" in
+  let range =
+    Range.create
+      ~start:(Position.create ~line:1 ~character:6)
+      ~end_:(Position.create ~line:1 ~character:7)
+  in
+  let run modes =
+    let data =
+      `Assoc
+        [ ( "ocamllsp"
+          , `Assoc
+              [ "version", `Int 1
+              ; "modes", `List (List.map modes ~f:(fun mode -> `String mode))
+              ] )
+        ]
+    in
+    let diagnostic =
+      Diagnostic.create
+        ~range
+        ~message:(`String "Error (warning 26): unused variable")
+        ~severity:DiagnosticSeverity.Warning
+        ~source:"ocamllsp"
+        ~data
+        ()
+    in
+    Helpers.test ~extra_env:(extra_env "plural") source (fun client ->
+      let textDocument = TextDocumentIdentifier.create ~uri:Helpers.uri in
+      let context =
+        CodeActionContext.create
+          ~diagnostics:[ diagnostic ]
+          ~only:[ CodeActionKind.QuickFix ]
+          ()
+      in
+      let+ response =
+        Client.request
+          client
+          (CodeAction (CodeActionParams.create ~textDocument ~range ~context ()))
+      in
+      let count =
+        Option.value response ~default:[]
+        |> List.count ~f:(function
+          | `CodeAction { CodeAction.title; _ } -> String.equal title "Mark as unused"
+          | `Command _ -> false)
+      in
+      Printf.printf "%s: %d\n" (String.concat modes ~sep:",") count)
+  in
+  run [ "ocaml"; "melange" ];
+  run [ "ocaml" ];
+  [%expect
+    {|
+    ocaml,melange: 1
+    ocaml: 0
+    |}]
+;;
+
+let%expect_test "a code-action request fetches its configuration set once" =
+  let dir = Test.temp_dir "code-action-configuration-snapshot" in
+  let log = Filename.concat dir "requests.log" in
+  Test.write_file log "";
+  let extra_env = ("FAKE_OCAML_MERLIN_LOG=" ^ log) :: extra_env "plural" in
+  let on_notification, _ = Test.drain_diagnostics () in
+  let handler = Client.Handler.make ~on_notification () in
+  (Test.run_initialized ~handler ~capabilities:(code_action_capabilities ()) ~extra_env
+   @@ fun client ->
+   let settings =
+     `Assoc
+       [ "diagnostics_delay", `Float 10.0
+       ; "merlinJumpCodeActions", `Assoc [ "enable", `Bool true ]
+       ]
+   in
+   let* () = Client.notification client (ChangeConfiguration { settings }) in
+   let source = "let value = 1" in
+   let* () = Test.open_document ~client ~uri:Helpers.uri ~source () in
+   Test.write_file log "";
+   let textDocument = TextDocumentIdentifier.create ~uri:Helpers.uri in
+   let context =
+     CodeActionContext.create
+       ~diagnostics:[]
+       ~only:
+         [ CodeActionKind.Other "switch"
+         ; CodeActionKind.Other "merlin-jump-let"
+         ; CodeActionKind.Other "type-annotate"
+         ]
+       ()
+   in
+   let position = Position.create ~line:0 ~character:4 in
+   let range = Range.create ~start:position ~end_:position in
+   let* (_ : [ `CodeAction of CodeAction.t | `Command of Command.t ] list option) =
+     Client.request
+       client
+       (CodeAction (CodeActionParams.create ~textDocument ~range ~context ()))
+   in
+   let request_count =
+     In_channel.with_open_text log In_channel.input_all
+     |> String.split_lines
+     |> List.count ~f:(String.is_substring ~substring:"File-Configurations")
+   in
+   Printf.printf "configuration requests: %d\n" request_count;
+   Test.exit_client client);
+  [%expect {| configuration requests: 1 |}]
+;;
+
+let request_fun_jump client ~uri ~position =
+  let settings = `Assoc [ "merlinJumpCodeActions", `Assoc [ "enable", `Bool true ] ] in
+  let* () = Client.notification client (ChangeConfiguration { settings }) in
+  let textDocument = TextDocumentIdentifier.create ~uri in
+  let context =
+    CodeActionContext.create
+      ~diagnostics:[]
+      ~only:[ CodeActionKind.Other "merlin-jump-fun" ]
+      ()
+  in
+  let range = Range.create ~start:position ~end_:position in
+  Client.request
+    client
+    (CodeAction (CodeActionParams.create ~textDocument ~range ~context ()))
+;;
+
+let print_fun_jumps = function
+  | None -> print_endline "<none>"
+  | Some actions ->
+    List.iter actions ~f:(function
+      | `Command _ -> ()
+      | `CodeAction
+          { CodeAction.title; command = Some { arguments = Some arguments; _ }; _ } ->
+        (match arguments with
+         | [ _; range ] ->
+           let { Range.start; _ } = Range.t_of_yojson range in
+           Printf.printf "%s: %d\n" title start.line
+         | _ -> ())
+      | `CodeAction _ -> ())
+;;
+
+let%expect_test "Merlin jump actions union and label mode-specific targets" =
+  let run source position =
+    Helpers.test
+      ~capabilities:(code_action_capabilities ())
+      ~extra_env:(extra_env "preprocessed")
+      source
+      (fun client ->
+         let+ actions = request_fun_jump client ~uri:Helpers.uri ~position in
+         print_fun_jumps actions)
+  in
+  run "let result = (fun () ->\n  1) ()" (Position.create ~line:1 ~character:2);
+  run
+    (String.concat
+       ~sep:"\n"
+       [ "OCAML_ON let result = (fun () -> OCAML_OFF"
+       ; "MELANGE_ON let result = (fun _ -> MELANGE_OFF"
+       ; "  1"
+       ; "OCAML_ON ) () OCAML_OFF"
+       ; "MELANGE_ON ) 0 MELANGE_OFF"
+       ])
+    (Position.create ~line:2 ~character:2);
+  [%expect
+    {|
+    Fun jump: 0
+    Fun jump (OCaml): 0
+    Fun jump (Melange): 1
+    |}]
+;;
+
+let%expect_test "Merlin jump commands canonicalize a symlinked document" =
+  let dir = Test.temp_dir "jump-symlink" in
+  let source = "let result = (fun () ->\n  1) ()" in
+  let original = Filename.concat dir "original.ml" in
+  let link = Filename.concat dir "link.ml" in
+  Test.write_file original source;
+  Unix.symlink original link;
+  let uri = DocumentUri.of_path link in
+  Helpers.test
+    ~uri
+    ~capabilities:(code_action_capabilities ())
+    ~extra_env:(extra_env "preprocessed")
+    source
+    (fun client ->
+       let+ actions =
+         request_fun_jump client ~uri ~position:(Position.create ~line:1 ~character:2)
+       in
+       let command_uri =
+         Option.value_exn actions
+         |> List.find_map ~f:(function
+           | `CodeAction
+               { CodeAction.command = Some { arguments = Some (uri :: _); _ }; _ } ->
+             Some (DocumentUri.t_of_yojson uri)
+           | `Command _ | `CodeAction _ -> None)
+         |> Option.value_exn
+       in
+       Printf.printf
+         "canonical command URI: %b\n"
+         (String.equal (DocumentUri.to_path command_uri) (Unix.realpath original)));
+  [%expect {| canonical command URI: true |}]
+;;
+
 let%expect_test "edit-producing custom requests reject multiple modes" =
   Helpers.test ~extra_env:(extra_env "preprocessed") source (fun client ->
     print_request_error
@@ -921,4 +1283,61 @@ let%expect_test "legacy counterpart lookup starts from the symlink target" =
    let* () = Fiber.Ivar.read diagnostics in
    Test.exit_client client);
   [%expect {| original interface: true |}]
+;;
+
+let%expect_test "cross-document edits pair exact counterparts by mode" =
+  let run label protocol ~ocaml_impl ~melange_impl =
+    let dir = Test.temp_dir ("counterpart-edits-" ^ label) in
+    let path name = Filename.concat dir name in
+    let interface = "val existing : int\n" in
+    Test.write_file (path "main.mli") interface;
+    Test.write_file (path "main.ocaml.ml") ocaml_impl;
+    Test.write_file (path "main.melange.ml") melange_impl;
+    let uri = DocumentUri.of_path (path "main.mli") in
+    let on_notification, _ = Test.drain_diagnostics () in
+    let handler = Client.Handler.make ~on_notification () in
+    Test.run_initialized ~cwd:dir ~handler ~extra_env:(extra_env ~root:dir protocol)
+    @@ fun client ->
+    let settings = `Assoc [ "diagnostics_delay", `Float 10.0 ] in
+    let* () = Client.notification client (ChangeConfiguration { settings }) in
+    let* () = Test.open_document ~client ~uri ~source:interface () in
+    let textDocument = TextDocumentIdentifier.create ~uri in
+    let context =
+      CodeActionContext.create
+        ~diagnostics:[]
+        ~only:[ CodeActionKind.Other "inferred_intf" ]
+        ()
+    in
+    let position = Position.create ~line:0 ~character:0 in
+    let range = Range.create ~start:position ~end_:position in
+    let* response =
+      Client.request
+        client
+        (CodeAction (CodeActionParams.create ~textDocument ~range ~context ()))
+    in
+    let actions = Option.value response ~default:[] in
+    Printf.printf "%s: %d\n" label (List.length actions);
+    Test.exit_client client
+  in
+  run
+    "matching"
+    "counterparts"
+    ~ocaml_impl:"let value = 1\n"
+    ~melange_impl:"let value = 1\n";
+  run
+    "divergent"
+    "counterparts"
+    ~ocaml_impl:"let value = 1\n"
+    ~melange_impl:"let value = \"one\"\n";
+  run
+    "disjoint"
+    "disjoint-counterparts"
+    ~ocaml_impl:"let value = 1\n"
+    ~melange_impl:"let value = 1\n";
+  [%expect
+    {|
+    matching: 1
+    divergent: 0
+    disjoint: 0
+    |}]
 ;;
