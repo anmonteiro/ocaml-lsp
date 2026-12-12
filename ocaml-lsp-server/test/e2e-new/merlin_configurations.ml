@@ -347,6 +347,53 @@ let%expect_test "document symbols preserve mode-specific type details" =
     |}]
 ;;
 
+let%expect_test "semantic tokens exclude a common preprocessor prologue" =
+  let source = "let x = generated" in
+  Helpers.test ~extra_env:(extra_env "prologue") source (fun client ->
+    let textDocument = TextDocumentIdentifier.create ~uri:Helpers.uri in
+    let+ response =
+      Client.request
+        client
+        (SemanticTokensFull (SemanticTokensParams.create ~textDocument ()))
+    in
+    let data = (Option.value_exn response).SemanticTokens.data in
+    let offset = ref 0 in
+    for i = 0 to (Array.length data / 5) - 1 do
+      offset := !offset + data.((5 * i) + 1);
+      print_endline (String.sub source ~pos:!offset ~len:data.((5 * i) + 2))
+    done);
+  [%expect
+    {|
+    x
+    generated
+    |}]
+;;
+
+let%expect_test "semantic tokens intersect mode-specific regions" =
+  let source =
+    "let shared = 1\nOCAML_ON let ocaml_only = shared OCAML_OFF\nlet use = shared"
+  in
+  Helpers.test ~extra_env:(extra_env "preprocessed") source (fun client ->
+    let textDocument = TextDocumentIdentifier.create ~uri:Helpers.uri in
+    let+ response =
+      Client.request
+        client
+        (SemanticTokensFull (SemanticTokensParams.create ~textDocument ()))
+    in
+    let data = Option.value_exn response |> fun tokens -> tokens.SemanticTokens.data in
+    let lines, _ =
+      Array.foldi data ~init:([], 0) ~f:(fun index (lines, line) value ->
+        if Int.rem index 5 = 0
+        then (
+          let line = line + value in
+          line :: lines, line)
+        else lines, line)
+    in
+    let lines = List.dedup_and_sort lines ~compare:Int.compare in
+    Test.print_result (`List (List.map lines ~f:(fun line -> `Int line))));
+  [%expect {| [ 0, 2 ] |}]
+;;
+
 let%expect_test "definition unions mode-specific targets" =
   let source =
     "OCAML_ON let target = 1 OCAML_OFF\n\
