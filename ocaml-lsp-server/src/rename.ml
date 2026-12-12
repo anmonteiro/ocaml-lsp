@@ -53,6 +53,36 @@ let identifier_range source (range : Range.t) =
     else range
 ;;
 
+let request_failed message =
+  Jsonrpc.Response.Error.raise
+    (Jsonrpc.Response.Error.make ~code:RequestFailed ~message ())
+;;
+
+let configured_values ~operation results =
+  match Document.Merlin.all_results ~name:operation results with
+  | Ok values -> values
+  | Error error -> Jsonrpc.Response.Error.raise error
+;;
+
+(* A generated declaration can have the same logical coordinates in every
+   mode. Validate before comparing edits; dropping it would rename only uses. *)
+let rename_targets merlin ~uri ~position ~scope =
+  let* { Document.Merlin.configurations; _ } =
+    Document.Merlin.configuration_context_exn merlin
+  in
+  let command =
+    Query_protocol.Occurrences (`Ident_at (Position.logical position), scope)
+  in
+  Document.Merlin.with_configurations
+    ~name:"rename"
+    merlin
+    ~configurations
+    (fun _ pipeline ->
+       let occurrences, _ = Query_commands.dispatch pipeline command in
+       List.map occurrences ~f:(Source_path.occurrence ~document_uri:uri pipeline)
+       |> Option.all)
+;;
+
 let prepare
       (state : State.t)
       { PrepareRenameParams.textDocument = { uri }; position; workDoneToken = _ }
@@ -61,21 +91,31 @@ let prepare
   match Document.kind doc with
   | `Other -> Fiber.return None
   | `Merlin merlin ->
-    let+ occurrences, (_ : Query_protocol.occurrences_status) =
-      Document.Merlin.dispatch_exn
-        ~name:"occurrences"
-        merlin
-        (Query_protocol.Occurrences (`Ident_at (Position.logical position), `Buffer))
-    in
+    let+ results = rename_targets merlin ~uri ~position ~scope:`Buffer in
     let source = Document.source doc in
-    List.find_map occurrences ~f:(fun (occurrence : Query_protocol.occurrence) ->
-      if occurrence.is_stale
-      then None
-      else (
-        let range = Range.of_loc occurrence.loc |> identifier_range source in
-        if Range.contains_position range position ~inclusive_end:true
-        then Some range
-        else None))
+    let ranges =
+      configured_values ~operation:"prepare rename" results
+      |> List.map ~f:(fun (configuration, targets) ->
+        let range =
+          Option.bind targets ~f:(fun targets ->
+            List.find_map targets ~f:(fun ({ Location.range; _ } : Location.t) ->
+              let range = identifier_range source range in
+              Option.some_if
+                (Lsp.Range.contains_position range position ~inclusive_end:true)
+                range))
+        in
+        configuration, range)
+    in
+    (match ranges with
+     | [] -> None
+     | (_, None) :: _ -> None
+     | (_, Some first) :: rest ->
+       if
+         List.for_all rest ~f:(function
+           | _, Some range -> Poly.equal range first
+           | _, None -> false)
+       then Some first
+       else request_failed "The applicable modes produced different rename ranges")
 ;;
 
 let workspace_edit_of_locations ~document_changes ~documents ~new_name locations =
@@ -83,14 +123,18 @@ let workspace_edit_of_locations ~document_changes ~documents ~new_name locations
     List.fold_left
       locations
       ~init:(Map.empty (module Uri))
-      ~f:(fun acc (uri, range) -> Map.add_multi acc ~key:uri ~data:range)
+      ~f:(fun acc ({ Location.uri; range } : Location.t) ->
+        Map.add_multi acc ~key:uri ~data:range)
     |> Map.mapi ~f:(fun ~key:doc_uri ~data:ranges ->
       let source =
         match Map.find documents doc_uri with
         | Some document -> Document.source document
         | None ->
           let source_path = Uri.to_path doc_uri in
-          In_channel.with_open_text source_path In_channel.input_all |> Msource.make
+          (match Fs_io.read_file source_path with
+           | Ok text -> Msource.make text
+           | Error _ | (exception (Sys_error _ | Unix.Unix_error _)) ->
+             request_failed ("Cannot read rename target: " ^ source_path))
       in
       List.map ranges ~f:(fun range ->
         let edit =
@@ -149,29 +193,34 @@ let rename (state : State.t) { RenameParams.textDocument = { uri }; position; ne
         state.store
         ~init:(Map.empty (module Uri))
         ~f:(fun document documents ->
-          Map.set documents ~key:(Document.uri document) ~data:document)
+          let uri = Document.uri document |> Source_path.uri in
+          Map.set documents ~key:uri ~data:document)
     in
-    let command =
-      Query_protocol.Occurrences (`Ident_at (Position.logical position), `Renaming)
-    in
-    let+ occurrences, _desync =
-      Document.Merlin.dispatch_exn ~name:"rename" merlin command
-    in
-    let locations =
-      List.filter_map occurrences ~f:(fun (occurrence : Query_protocol.occurrence) ->
-        match occurrence.is_stale with
-        | true -> None
-        | false ->
-          let loc = occurrence.loc in
-          let uri =
-            match loc.loc_start.pos_fname with
-            | "" -> uri
-            | path -> Uri.of_path path
-          in
-          Some (uri, Range.of_loc loc))
-    in
+    let+ results = rename_targets merlin ~uri ~position ~scope:`Renaming in
     let document_changes =
       Capabilities.workspace_edit_document_changes (State.client_capabilities state)
     in
-    workspace_edit_of_locations ~document_changes ~documents ~new_name:newName locations
+    let edits =
+      configured_values ~operation:"rename" results
+      |> List.map ~f:(fun (configuration, targets) ->
+        let locations =
+          match targets with
+          | Some locations -> locations
+          | None -> request_failed "Cannot rename a generated or stale occurrence"
+        in
+        let edit =
+          workspace_edit_of_locations
+            ~document_changes
+            ~documents
+            ~new_name:newName
+            locations
+        in
+        configuration, edit)
+    in
+    (match edits with
+     | [] -> WorkspaceEdit.create ()
+     | (_, first) :: rest ->
+       if List.for_all rest ~f:(fun (_, edit) -> Poly.equal edit first)
+       then first
+       else request_failed "The applicable modes produced different rename targets")
 ;;
