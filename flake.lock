@@ -21,11 +21,11 @@
     "merlin": {
       "flake": false,
       "locked": {
-        "lastModified": 1797088643,
-        "narHash": "sha256-A3bRHYcImEqyl6anYSyZXzVU8l/Q2vZGSykwsAMHyuo=",
+        "lastModified": 1797117139,
+        "narHash": "sha256-I0EWcCkXBrHQ2fOtRDzbUSlMxzJvLQbKBLWQUiyHGWc=",
         "owner": "anmonteiro",
         "repo": "merlin",
-        "rev": "aff143d43a7561579289598e28e7f269bda5d62e",
+        "rev": "06ca50eae5977c88b105f79e2be86c032c294ec3",
         "type": "github"
       },
       "original": {

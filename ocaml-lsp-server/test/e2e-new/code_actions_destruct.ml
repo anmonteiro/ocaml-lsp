@@ -41,7 +41,7 @@ let rec censor_backtraces = function
   | json -> json
 ;;
 
-let%expect_test "malformed object method leaks a destruct assertion" =
+let%expect_test "destruct on a malformed object method" =
   let source = "object method x with|0" in
   let range = range ~start_line:0 ~start_character:21 ~end_line:0 ~end_character:21 in
   let makeRequest textDocument =
@@ -56,13 +56,27 @@ let%expect_test "malformed object method leaks a destruct assertion" =
     | Ok response -> print_code_action_result response);
   [%expect
     {|
+    Code actions:
     {
-      "data": {
-        "exn": "Assert_failure(\"src/analysis/destruct.ml\", _, _)",
-        "backtrace": "<censored>"
+      "edit": {
+        "documentChanges": [
+          {
+            "edits": [
+              {
+                "newText": "\n| 1 -> _",
+                "range": {
+                  "end": { "character": 22, "line": 0 },
+                  "start": { "character": 22, "line": 0 }
+                }
+              }
+            ],
+            "textDocument": { "uri": "file:///foo.ml", "version": 0 }
+          }
+        ]
       },
-      "code": -32603,
-      "message": "uncaught exception"
+      "isPreferred": false,
+      "kind": "destruct (enumerate cases)",
+      "title": "Destruct (enumerate cases)"
     }
     |}]
 ;;

@@ -793,6 +793,16 @@ let%expect_test "rename does not retain the Merlin configuration process after c
              ~text:"let result = Lib.value\n"
          in
          let textDocument = TextDocumentIdentifier.create ~uri:(uri "lib.ml") in
+         (* Configuration is loaded lazily, so query before checking its lifetime. *)
+         let* _ =
+           Client.request
+             client
+             (TextDocumentHover
+                (HoverParams.create
+                   ~textDocument
+                   ~position:(Position.create ~line:0 ~character:5)
+                   ()))
+         in
          let rec rename_times = function
            | 0 -> Fiber.return ()
            | n ->
