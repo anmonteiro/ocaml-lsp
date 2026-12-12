@@ -96,6 +96,7 @@ let setup_cross_file_workspace () =
     (Filename.concat dir "dune")
     "(library\n (name reference_files)\n (wrapped false))\n";
   Test.write_file (Filename.concat dir "lib.ml") "let value = 1\n";
+  Test.write_file (Filename.concat dir "lib.mli") "val value : int\n";
   Test.write_file (Filename.concat dir "main.ml") "let result = Lib.value\n";
   Test.write_file (Filename.concat dir "other.ml") "let other = Lib.value\n";
   Test.run_command ~cwd:dir "dune build @ocaml-index";
@@ -150,6 +151,7 @@ let%expect_test "cross-file includeDeclaration filters the declaration" =
     {|
     with declaration:
     lib.ml: ((0, 4), (0, 9))
+    lib.mli: ((0, 4), (0, 9))
     main.ml: ((0, 17), (0, 22))
     other.ml: ((0, 16), (0, 21))
     without declaration:
