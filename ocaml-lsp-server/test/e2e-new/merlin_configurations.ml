@@ -267,6 +267,130 @@ let%expect_test "signature help preserves mode-specific active parameters" =
     |}]
 ;;
 
+let%expect_test "a preprocessor prologue does not introduce document symbols" =
+  Helpers.test ~extra_env:(extra_env "prologue") "let x = generated" (fun client ->
+    let textDocument = TextDocumentIdentifier.create ~uri:Helpers.uri in
+    let params = DocumentSymbolParams.create ~textDocument () in
+    let+ response = Client.request client (Lsp.Client_request.DocumentSymbol params) in
+    match response with
+    | Some (`SymbolInformation symbols) ->
+      List.iter symbols ~f:(fun (s : SymbolInformation.t) -> print_endline s.name)
+    | _ -> failwith "expected a flat symbol list");
+  [%expect {| x |}]
+;;
+
+let%expect_test "only the authored use of a generated binding is a reference" =
+  Helpers.test ~extra_env:(extra_env "prologue") "let x = generated" (fun client ->
+    let textDocument = TextDocumentIdentifier.create ~uri:Helpers.uri in
+    let context = ReferenceContext.create ~includeDeclaration:true in
+    let position = Position.create ~line:0 ~character:16 in
+    let* definition =
+      Client.request
+        client
+        (TextDocumentDefinition (DefinitionParams.create ~textDocument ~position ()))
+    in
+    Printf.printf "definition: %b\n" (Option.is_some definition);
+    let+ response =
+      Client.request
+        client
+        (TextDocumentReferences
+           (ReferenceParams.create ~textDocument ~position ~context ()))
+    in
+    List.iter (Option.value_exn response) ~f:(fun (loc : Location.t) ->
+      print_endline (Range.to_string loc.range)));
+  [%expect
+    {|
+    definition: false
+    ((0, 8), (0, 17))
+    |}]
+;;
+
+let%expect_test "document symbols preserve mode-specific type details" =
+  let capabilities =
+    let documentSymbol =
+      DocumentSymbolClientCapabilities.create ~hierarchicalDocumentSymbolSupport:true ()
+    in
+    let textDocument = TextDocumentClientCapabilities.create ~documentSymbol () in
+    ClientCapabilities.create ~textDocument ()
+  in
+  Helpers.test
+    ~capabilities
+    ~extra_env:(extra_env "preprocessed")
+    "let shared = 1\nlet value = MODE_SYMBOL_EXPR"
+    (fun client ->
+       let textDocument = TextDocumentIdentifier.create ~uri:Helpers.uri in
+       let params = DocumentSymbolParams.create ~textDocument () in
+       let+ response = Client.request client (Lsp.Client_request.DocumentSymbol params) in
+       let symbols =
+         match response with
+         | Some (`DocumentSymbol symbols) -> symbols
+         | Some (`SymbolInformation _) | None -> failwith "missing document symbols"
+       in
+       let find_symbol name =
+         List.find_exn symbols ~f:(fun (symbol : DocumentSymbol.t) ->
+           String.equal symbol.name name)
+       in
+       Printf.printf "symbols: %d\n" (List.length symbols);
+       Printf.printf
+         "shared detail: %s\n"
+         (Option.value (find_symbol "shared").detail ~default:"<none>");
+       Printf.printf
+         "divergent detail:\n%s\n"
+         (Option.value_exn (find_symbol "value").detail));
+  [%expect
+    {|
+    symbols: 2
+    shared detail: <none>
+    divergent detail:
+    OCaml: int
+    Melange: string
+    |}]
+;;
+
+let%expect_test "definition unions mode-specific targets" =
+  let source =
+    "OCAML_ON let target = 1 OCAML_OFF\n\
+     MELANGE_ON let target = 2 MELANGE_OFF\n\
+     let _ = target"
+  in
+  Helpers.test ~extra_env:(extra_env "preprocessed") source (fun client ->
+    let textDocument = TextDocumentIdentifier.create ~uri:Helpers.uri in
+    let+ response =
+      Client.request
+        client
+        (TextDocumentDefinition
+           (DefinitionParams.create
+              ~textDocument
+              ~position:(Position.create ~line:2 ~character:10)
+              ()))
+    in
+    let print_location { Location.uri; range = { Range.start; _ } } =
+      Printf.printf
+        "%s:%d:%d\n"
+        (DocumentUri.to_path uri |> Filename.basename)
+        start.line
+        start.character
+    in
+    match response with
+    | None -> print_endline "none"
+    | Some (`SingleLocation location) -> print_location location
+    | Some (`Location locations) -> List.iter locations ~f:print_location
+    | Some (`LocationLink links) ->
+      List.iter
+        links
+        ~f:(fun { LocationLink.targetUri; targetRange = { Range.start; _ }; _ } ->
+          Printf.printf
+            "%s:%d:%d\n"
+            (DocumentUri.to_path targetUri |> Filename.basename)
+            start.line
+            start.character));
+  [%expect
+    {|
+    test.ml:0:13
+    test.ml:1:15
+    |}]
+;;
+
 let%expect_test "cancellation discards a partial multi-mode hover" =
   let dir = Test.temp_dir "cancel-modes" in
   let log = Filename.concat dir "preprocess.log" in
