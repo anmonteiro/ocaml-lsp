@@ -61,6 +61,21 @@ let has_completion items label =
   List.exists items ~f:(fun (item : CompletionItem.t) -> String.equal item.label label)
 ;;
 
+let print_request_error request =
+  let* result = Fiber.collect_errors (fun () -> request) in
+  match result with
+  | Error [ { Exn_with_backtrace.exn = Jsonrpc.Response.Error.E error; _ } ] ->
+    Printf.printf
+      "%s: %s\n"
+      (Jsonrpc.Response.Error.Code.to_string error.code)
+      error.message;
+    Fiber.return ()
+  | Error errors -> Fiber.reraise_all errors
+  | Ok _ ->
+    print_endline "unexpected success";
+    Fiber.return ()
+;;
+
 let rec wait_for_preprocess_mode path mode =
   let found =
     Sys.file_exists path
@@ -129,6 +144,37 @@ let%expect_test "old Dune falls back only on the exact unsupported response" =
     let+ response = request client Helpers.uri in
     Test.print_result response);
   [%expect {| [ { "mode": null, "isDefault": true } ] |}]
+;;
+
+let%expect_test "completePrefixAtPos selects the default configuration" =
+  let module Req = Ocaml_lsp_server.Custom_request.Complete_prefix_at_pos in
+  let source = "let MODE_NAME = MODE_EXPR\nlet value = " in
+  let run protocol =
+    Helpers.test ~extra_env:(extra_env protocol) source (fun client ->
+      let text_document = TextDocumentIdentifier.create ~uri:Helpers.uri in
+      let position = Position.create ~line:1 ~character:12 in
+      let params =
+        Req.Request_params.create ~text_document ~position ~prefix:"ocaml"
+        |> Req.Request_params.yojson_of_t
+      in
+      let+ response = Test.custom_request client Req.meth params in
+      let open Yojson.Safe.Util in
+      response
+      |> member "entries"
+      |> to_list
+      |> List.iter ~f:(fun item ->
+        Printf.printf
+          "%s: %s\n"
+          (item |> member "label" |> to_string)
+          (item |> member "detail" |> to_string)))
+  in
+  run "preprocessed";
+  run "reversed-preprocessed";
+  [%expect
+    {|
+    ocamlOnly: int
+    ocamlOnly: int
+    |}]
 ;;
 
 let%expect_test "invalid plural responses do not synthesize a default" =
@@ -662,6 +708,17 @@ let%expect_test "definition unions mode-specific targets" =
     test.ml:0:13
     test.ml:1:15
     |}]
+;;
+
+let%expect_test "edit-producing custom requests reject multiple modes" =
+  Helpers.test ~extra_env:(extra_env "preprocessed") source (fun client ->
+    print_request_error
+      (Test.custom_request
+         client
+         "ocamllsp/inferIntf"
+         (`List [ DocumentUri.yojson_of_t Helpers.uri ])));
+  [%expect
+    {| RequestFailed: This request is unavailable for files with multiple Merlin configurations |}]
 ;;
 
 let%expect_test "cancellation discards a partial multi-mode hover" =
