@@ -151,6 +151,7 @@ let protocol =
   | Some "error" -> `Error
   | Some "by-path" -> `By_path
   | Some "preprocessed" -> `Preprocessed
+  | Some "prologue" -> `Prologue
   | Some "reversed-preprocessed" -> `Reversed_preprocessed
   | Some "extended-preprocessed" -> `Extended_preprocessed
   | Some "slow-preprocessed" -> `Slow_preprocessed
@@ -174,7 +175,7 @@ let response_for_path path =
   | `By_path ->
     let mode = Filename.basename path |> Filename.remove_extension in
     configurations [ configuration ~mode ~is_default:true (directives ()) ]
-  | `Preprocessed | `Slow_preprocessed -> preprocessed_configurations ()
+  | `Preprocessed | `Slow_preprocessed | `Prologue -> preprocessed_configurations ()
   | `Switching_preprocessed ->
     if Sys.file_exists (Sys.getenv "FAKE_OCAML_MERLIN_SHARED")
     then preprocessed_configurations ()
@@ -274,6 +275,7 @@ let preprocess mode path =
         Unix.sleepf 0.01
       done);
   let input = In_channel.with_open_bin path In_channel.input_all in
+  if protocol = `Prologue then Printf.printf "let generated = 1\n# 1 %S\n" path;
   if String.equal mode "extended"
   then print_string (input ^ "\nlet =")
   else (
