@@ -66,6 +66,37 @@ let rec wait_for_preprocess_mode path mode =
     wait_for_preprocess_mode path mode
 ;;
 
+let run_diagnostics protocol source =
+  let diagnostics = Fiber.Ivar.create () in
+  let handler =
+    Client.Handler.make
+      ~on_notification:(fun _ -> function
+         | PublishDiagnostics params ->
+           let* current = Fiber.Ivar.peek diagnostics in
+           (match current with
+            | Some _ -> Fiber.return ()
+            | None -> Fiber.Ivar.fill diagnostics params)
+         | _ -> Fiber.return ())
+      ()
+  in
+  Test.run_initialized ~handler ~extra_env:(extra_env protocol) (fun client ->
+    let textDocument =
+      TextDocumentItem.create
+        ~uri:Helpers.uri
+        ~languageId:(LanguageKind.Other "ocaml")
+        ~version:0
+        ~text:source
+    in
+    let* () =
+      Client.notification
+        client
+        (TextDocumentDidOpen (DidOpenTextDocumentParams.create ~textDocument))
+    in
+    let* diagnostics = Fiber.Ivar.read diagnostics in
+    PublishDiagnosticsParams.yojson_of_t diagnostics |> Test.print_result;
+    Test.shutdown_client client)
+;;
+
 let%expect_test "plural and exclusive configuration sets" =
   let run protocol =
     Helpers.test ~extra_env:(extra_env protocol) source (fun client ->
@@ -187,6 +218,74 @@ let%expect_test "exclusive files execute only their applicable mode" =
     Test.print_result (`List (List.map modes ~f:(fun mode -> `String mode)));
     Test.exit_client client);
   [%expect {| [ "melange" ] |}]
+;;
+
+let%expect_test "diagnostics retain mode contributors" =
+  run_diagnostics
+    "plural"
+    {ocaml|let head = function
+  | value :: _ -> value
+|ocaml};
+  run_diagnostics "plural" "let =";
+  [%expect
+    {|
+    {
+      "diagnostics": [
+        {
+          "data": { "ocamllsp": { "version": 1, "modes": [ "ocaml" ] } },
+          "message": "Warning 8: this pattern-matching is not exhaustive.\n  Here is an example of a case that is not matched: []",
+          "range": {
+            "end": { "character": 23, "line": 1 },
+            "start": { "character": 11, "line": 0 }
+          },
+          "severity": 2,
+          "source": "ocamllsp (OCaml)"
+        }
+      ],
+      "uri": "file:///test.ml"
+    }
+    {
+      "diagnostics": [
+        {
+          "data": {
+            "ocamllsp": { "version": 1, "modes": [ "ocaml", "melange" ] }
+          },
+          "message": "Syntax error: let-extension (with punning) expected.",
+          "range": {
+            "end": { "character": 3, "line": 0 },
+            "start": { "character": 0, "line": 0 }
+          },
+          "severity": 1,
+          "source": "ocamllsp"
+        }
+      ],
+      "uri": "file:///test.ml"
+    }
+    |}]
+;;
+
+let%expect_test "generated diagnostic locations are not clamped to the source" =
+  let diagnostics = Fiber.Ivar.create () in
+  let handler =
+    Client.Handler.make
+      ~on_notification:(fun _ -> function
+         | PublishDiagnostics params -> Fiber.Ivar.fill diagnostics params
+         | _ -> Fiber.return ())
+      ()
+  in
+  (Test.run_initialized ~handler ~extra_env:(extra_env "extended-preprocessed")
+   @@ fun client ->
+   let* () = Test.open_document ~client ~uri:Helpers.uri ~source:"let value = 1" () in
+   let* { PublishDiagnosticsParams.diagnostics = published; _ } =
+     Fiber.Ivar.read diagnostics
+   in
+   let generated_location_retained =
+     List.exists published ~f:(fun { Diagnostic.range = { Range.start; _ }; _ } ->
+       start.line > 0)
+   in
+   Printf.printf "generated location retained: %b\n" generated_location_retained;
+   Test.exit_client client);
+  [%expect {| generated location retained: true |}]
 ;;
 
 let%expect_test "hover preserves divergent mode results" =
@@ -470,6 +569,58 @@ let%expect_test "cancellation discards a partial multi-mode hover" =
      | `Ok _ -> print_endline "unexpected result");
     Test.exit_client client);
   [%expect {| cancelled |}]
+;;
+
+let%expect_test "closing and reopening discards in-flight diagnostics" =
+  let dir = Test.temp_dir "reopen-diagnostics" in
+  let log = Filename.concat dir "preprocess.log" in
+  let gate = Filename.concat dir "release" in
+  Test.write_file log "";
+  let extra_env =
+    [ "FAKE_OCAML_MERLIN_PP_LOG=" ^ log; "FAKE_OCAML_MERLIN_PP_GATE=" ^ gate ]
+    @ extra_env "slow-preprocessed"
+  in
+  let closed = Fiber.Ivar.create () in
+  let fresh = Fiber.Ivar.create () in
+  let reopened = ref false in
+  let stale = ref [] in
+  let handler =
+    Client.Handler.make
+      ~on_notification:(fun _ -> function
+         | PublishDiagnostics { diagnostics; _ } ->
+           if !reopened then stale := diagnostics @ !stale;
+           if List.is_empty diagnostics
+           then (
+             let signal = if !reopened then fresh else closed in
+             let* filled = Fiber.Ivar.peek signal in
+             match filled with
+             | Some () -> Fiber.return ()
+             | None -> Fiber.Ivar.fill signal ())
+           else Fiber.return ()
+         | _ -> Fiber.return ())
+      ()
+  in
+  Test.run_initialized ~handler ~extra_env ~timeout:15.0 (fun client ->
+    let uri = Helpers.uri in
+    let settings = `Assoc [ "diagnostics_delay", `Float 0.0 ] in
+    let* () = Client.notification client (ChangeConfiguration { settings }) in
+    let* () = Test.open_document ~client ~uri ~source:"let old = missing_old" () in
+    let* () = wait_for_preprocess_mode log "melange" in
+    let textDocument = TextDocumentIdentifier.create ~uri in
+    let* () =
+      Client.notification
+        client
+        (TextDocumentDidClose (DidCloseTextDocumentParams.create ~textDocument))
+    in
+    let* () = Fiber.Ivar.read closed in
+    reopened := true;
+    let* () = Test.open_document ~client ~uri ~source:"let fresh = 1" () in
+    let* (_ : Yojson.Safe.t) = request client uri in
+    Test.write_file gate "";
+    let* () = Fiber.Ivar.read fresh in
+    Printf.printf "stale diagnostics: %d\n" (List.length !stale);
+    Test.shutdown_client client);
+  [%expect {| stale diagnostics: 0 |}]
 ;;
 
 let%expect_test "missing counterparts do not imply a file can be created" =

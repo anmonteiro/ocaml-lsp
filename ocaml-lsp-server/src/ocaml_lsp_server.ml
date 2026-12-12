@@ -206,6 +206,7 @@ let set_diagnostics detached diagnostics doc =
   match Document.kind doc with
   | `Other -> Fiber.return ()
   | `Merlin merlin ->
+    let generation = Diagnostics.begin_merlin_generation diagnostics uri in
     let async send =
       let+ () =
         task_if_running detached ~f:(fun () ->
@@ -237,8 +238,8 @@ let set_diagnostics detached diagnostics doc =
        async (fun () -> Diagnostics.send diagnostics (`One uri))
      | Reason | Ocaml | Mlx ->
        async (fun () ->
-         let* () = Diagnostics.merlin_diagnostics diagnostics merlin in
-         Diagnostics.send diagnostics (`One uri)))
+         let* current = Diagnostics.merlin_diagnostics diagnostics merlin ~generation in
+         if current then Diagnostics.send diagnostics (`One uri) else Fiber.return ()))
 ;;
 
 let register_dune_and_cram_text_document_sync server (capabilities : ClientCapabilities.t)
@@ -939,7 +940,12 @@ let on_notification server (notification : Client_notification.t) : State.t Fibe
             | `Merlin _, Reason when Option.is_none (Bin.which ocamlmerlin_reason) ->
               Fiber.return ()
             | `Merlin merlin, (Reason | Ocaml | Mlx) ->
-              Diagnostics.merlin_diagnostics diagnostics merlin
+              let uri = Document.Merlin.to_doc merlin |> Document.uri in
+              let generation = Diagnostics.begin_merlin_generation diagnostics uri in
+              let+ (_ : bool) =
+                Diagnostics.merlin_diagnostics diagnostics merlin ~generation
+              in
+              ()
             | `Merlin _, (Dune | Cram | Menhir | Ocamllex) -> assert false)
         in
         Diagnostics.send diagnostics `All
