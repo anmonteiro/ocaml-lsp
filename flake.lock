@@ -21,15 +21,16 @@
     "merlin": {
       "flake": false,
       "locked": {
-        "lastModified": 1796112179,
-        "narHash": "sha256-Vm4dxdJAjOdGqJf5AaQMGz0NV2NTcjxu6qMlErmf/2M=",
-        "owner": "ocaml",
+        "lastModified": 1797117139,
+        "narHash": "sha256-I0EWcCkXBrHQ2fOtRDzbUSlMxzJvLQbKBLWQUiyHGWc=",
+        "owner": "anmonteiro",
         "repo": "merlin",
-        "rev": "6eb9e16f334b0b21f3bc906ec3f5a6339c85dede",
+        "rev": "06ca50eae5977c88b105f79e2be86c032c294ec3",
         "type": "github"
       },
       "original": {
-        "owner": "ocaml",
+        "owner": "anmonteiro",
+        "ref": "anmonteiro/editor-mode-prototype",
         "repo": "merlin",
         "type": "github"
       }

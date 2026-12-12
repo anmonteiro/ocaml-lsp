@@ -1955,9 +1955,9 @@ let%expect_test "deprecation on argument labels versus record fields" =
     optional_pattern ?leg$: deprecated=absent tags=absent
     (fun ~legacy:(legacy [@deprecated]) -> leg$): deprecated=true tags=absent
     (fun ?legacy:(legacy [@deprecated]) () -> leg$): deprecated=true tags=absent
-    (fun (r : M.t) -> r.leg$): deprecated=absent tags=absent
-    ({ leg$ = 1; current = 2 } : M.t): deprecated=absent tags=absent
-    M.consume { leg$ = 1; current = 2 }: deprecated=absent tags=absent
+    (fun (r : M.t) -> r.leg$): deprecated=true tags=absent
+    ({ leg$ = 1; current = 2 } : M.t): deprecated=true tags=absent
+    M.consume { leg$ = 1; current = 2 }: deprecated=true tags=absent
     tags=true
     M.old_f$: deprecated=absent tags=deprecated
     M.old_fun ~leg$: deprecated=absent tags=absent
@@ -1967,9 +1967,9 @@ let%expect_test "deprecation on argument labels versus record fields" =
     optional_pattern ?leg$: deprecated=absent tags=absent
     (fun ~legacy:(legacy [@deprecated]) -> leg$): deprecated=absent tags=deprecated
     (fun ?legacy:(legacy [@deprecated]) () -> leg$): deprecated=absent tags=deprecated
-    (fun (r : M.t) -> r.leg$): deprecated=absent tags=absent
-    ({ leg$ = 1; current = 2 } : M.t): deprecated=absent tags=absent
-    M.consume { leg$ = 1; current = 2 }: deprecated=absent tags=absent
+    (fun (r : M.t) -> r.leg$): deprecated=absent tags=deprecated
+    ({ leg$ = 1; current = 2 } : M.t): deprecated=absent tags=deprecated
+    M.consume { leg$ = 1; current = 2 }: deprecated=absent tags=deprecated
     |}]
 ;;
 
