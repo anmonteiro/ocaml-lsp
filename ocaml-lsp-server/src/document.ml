@@ -537,16 +537,6 @@ module Merlin = struct
       Query_commands.dispatch pipeline command)
   ;;
 
-  let doc_comment pipeline pos =
-    let res =
-      let command = Query_protocol.Document (None, pos) in
-      Query_commands.dispatch pipeline command
-    in
-    match res with
-    | `Found s | `Builtin s -> Some s
-    | _ -> None
-  ;;
-
   let syntax_doc pipeline pos =
     let res =
       let command = Query_protocol.Syntax_document pos in
@@ -563,10 +553,6 @@ module Merlin = struct
     ; doc : string option
     ; syntax_doc : Query_protocol.syntax_doc_result option
     }
-
-  let doc_comment ?name doc pos =
-    with_pipeline_exn ?name doc (fun pipeline -> doc_comment pipeline pos)
-  ;;
 end
 
 let kind = function
