@@ -52,6 +52,20 @@ let print_error request =
 
 let source = "let value = 1"
 
+let rec wait_for_preprocess_mode path mode =
+  let found =
+    Sys.file_exists path
+    && In_channel.with_open_text path In_channel.input_all
+       |> String.split_lines
+       |> fun modes -> List.mem modes mode ~equal:String.equal
+  in
+  if found
+  then Fiber.return ()
+  else
+    let* () = Lev_fiber.Timer.sleepf 0.01 in
+    wait_for_preprocess_mode path mode
+;;
+
 let%expect_test "plural and exclusive configuration sets" =
   let run protocol =
     Helpers.test ~extra_env:(extra_env protocol) source (fun client ->
@@ -146,6 +160,145 @@ let%expect_test "configuration lookup canonicalizes a symlinked document" =
    Test.print_result response;
    Test.exit_client client);
   [%expect {| [ { "mode": "original", "isDefault": true } ] |}]
+;;
+
+let%expect_test "exclusive files execute only their applicable mode" =
+  let dir = Test.temp_dir "exclusive-mode" in
+  let log = Filename.concat dir "preprocess.log" in
+  Test.write_file log "";
+  let extra_env =
+    ("FAKE_OCAML_MERLIN_PP_LOG=" ^ log) :: extra_env "exclusive-preprocessed"
+  in
+  let on_notification, _ = Test.drain_diagnostics () in
+  let handler = Client.Handler.make ~on_notification () in
+  Test.run_initialized ~handler ~extra_env (fun client ->
+    let settings = `Assoc [ "diagnostics_delay", `Float 10.0 ] in
+    let* () = Client.notification client (ChangeConfiguration { settings }) in
+    let source = "let value = MODE_EXPR\nlet _ = value" in
+    let* () = Test.open_document ~client ~uri:Helpers.uri ~source () in
+    let* (_ : Hover.t option) =
+      Hover_helpers.hover client (Position.create ~line:1 ~character:10)
+    in
+    let modes =
+      In_channel.with_open_text log In_channel.input_all
+      |> String.split_lines
+      |> List.dedup_and_sort ~compare:String.compare
+    in
+    Test.print_result (`List (List.map modes ~f:(fun mode -> `String mode)));
+    Test.exit_client client);
+  [%expect {| [ "melange" ] |}]
+;;
+
+let%expect_test "hover preserves divergent mode results" =
+  let source = "let value = MODE_EXPR\nlet _ = value" in
+  Helpers.test ~extra_env:(extra_env "preprocessed") source (fun client ->
+    let+ response = Hover_helpers.hover client (Position.create ~line:1 ~character:10) in
+    Hover_helpers.print_hover response);
+  [%expect
+    {|
+    {
+      "contents": {
+        "kind": "plaintext",
+        "value": "OCaml:\nint\n\nMelange:\nstring"
+      },
+      "range": {
+        "end": { "character": 13, "line": 1 },
+        "start": { "character": 8, "line": 1 }
+      }
+    }
+    |}]
+;;
+
+let%expect_test "hover folds an arbitrary configuration list" =
+  let source = "let value = MODE_EXPR\nlet _ = value" in
+  Helpers.test ~extra_env:(extra_env "three-preprocessed") source (fun client ->
+    let+ response = Hover_helpers.hover client (Position.create ~line:1 ~character:10) in
+    Hover_helpers.print_hover response);
+  [%expect
+    {|
+    {
+      "contents": {
+        "kind": "plaintext",
+        "value": "OCaml:\nint\n\nMelange:\nstring\n\nnative:\nbool"
+      },
+      "range": {
+        "end": { "character": 13, "line": 1 },
+        "start": { "character": 8, "line": 1 }
+      }
+    }
+    |}]
+;;
+
+let%expect_test "partial hover labels its successful mode" =
+  let source = "OCAML_ON let value = 1 OCAML_OFF\nOCAML_ON let _ = value OCAML_OFF" in
+  Helpers.test ~extra_env:(extra_env "preprocessed") source (fun client ->
+    let+ response = Hover_helpers.hover client (Position.create ~line:1 ~character:19) in
+    Hover_helpers.print_hover response);
+  [%expect
+    {|
+    {
+      "contents": { "kind": "plaintext", "value": "OCaml:\nint" },
+      "range": {
+        "end": { "character": 22, "line": 1 },
+        "start": { "character": 17, "line": 1 }
+      }
+    }
+    |}]
+;;
+
+let%expect_test "signature help preserves mode-specific active parameters" =
+  let source =
+    "let apply = MODE_LAMBDA________________\nlet _ = MODE_CALL__________________2"
+  in
+  let position =
+    Position.create ~line:1 ~character:(8 + String.length "MODE_CALL__________________")
+  in
+  let capabilities = Signature_help.make_capabilities ~activeParameterSupport:true () in
+  Helpers.test ~capabilities ~extra_env:(extra_env "preprocessed") source (fun client ->
+    let+ response = Signature_help.signature_help client position in
+    let { SignatureHelp.signatures; _ } = response in
+    List.iter signatures ~f:(fun { SignatureInformation.activeParameter; label; _ } ->
+      let active_parameter = Option.join activeParameter |> Option.value_exn in
+      Printf.printf "%s (active %d)\n" label active_parameter));
+  [%expect
+    {|
+    apply : int -> int -> int (active 1)
+    apply : int -> int -> int -> int (active 2)
+    |}]
+;;
+
+let%expect_test "cancellation discards a partial multi-mode hover" =
+  let dir = Test.temp_dir "cancel-modes" in
+  let log = Filename.concat dir "preprocess.log" in
+  Test.write_file log "";
+  let extra_env = ("FAKE_OCAML_MERLIN_PP_LOG=" ^ log) :: extra_env "slow-preprocessed" in
+  let on_notification, _ = Test.drain_diagnostics () in
+  let handler = Client.Handler.make ~on_notification () in
+  Test.run_initialized ~handler ~extra_env ~timeout:15.0 (fun client ->
+    let source = "let value = MODE_EXPR\nlet _ = value" in
+    let settings = `Assoc [ "diagnostics_delay", `Float 10.0 ] in
+    let* () = Client.notification client (ChangeConfiguration { settings }) in
+    let* () = Test.open_document ~client ~uri:Helpers.uri ~source () in
+    let textDocument = TextDocumentIdentifier.create ~uri:Helpers.uri in
+    let params =
+      HoverParams.create
+        ~textDocument
+        ~position:(Position.create ~line:1 ~character:10)
+        ()
+    in
+    let cancel = Fiber.Cancel.create () in
+    let* result, () =
+      Fiber.fork_and_join
+        (fun () -> Client.request_with_cancel client cancel (TextDocumentHover params))
+        (fun () ->
+           let* () = wait_for_preprocess_mode log "melange" in
+           Fiber.Cancel.fire cancel)
+    in
+    (match result with
+     | `Cancelled -> print_endline "cancelled"
+     | `Ok _ -> print_endline "unexpected result");
+    Test.exit_client client);
+  [%expect {| cancelled |}]
 ;;
 
 let%expect_test "missing counterparts do not imply a file can be created" =

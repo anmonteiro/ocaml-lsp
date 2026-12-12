@@ -425,27 +425,51 @@ let text_document_lens
   let doc = Document_store.get store uri in
   match Document.kind doc with
   | `Other -> Fiber.return []
-  | `Merlin m when Document.Merlin.kind m = Intf -> Fiber.return []
   | `Merlin doc ->
-    let+ outline = Document.Merlin.dispatch_exn ~name:"outline" doc Outline in
-    let rec symbol_info_of_outline_item (item : Query_protocol.item) =
-      let children =
-        if for_nested_bindings
-        then List.concat_map item.children ~f:symbol_info_of_outline_item
-        else []
-      in
-      match item.outline_type with
-      | None -> children
-      | Some typ ->
-        let loc = item.location in
-        let info =
-          let range = Range.of_loc loc in
-          let command = Command.create ~title:typ ~command:"" () in
-          CodeLens.create ~range ~command ()
-        in
-        info :: children
+    let* { Document.Merlin.configurations; kind } =
+      Document.Merlin.configuration_context_exn doc
     in
-    List.concat_map ~f:symbol_info_of_outline_item outline
+    if kind = Intf
+    then Fiber.return []
+    else
+      let+ configured =
+        Document.Merlin.dispatch_all ~name:"outline" doc ~configurations Outline
+      in
+      let rec symbol_info_of_outline_item (item : Query_protocol.item) =
+        let children =
+          if for_nested_bindings
+          then List.concat_map item.children ~f:symbol_info_of_outline_item
+          else []
+        in
+        match item.outline_type with
+        | None -> children
+        | Some typ ->
+          let loc = item.location in
+          let info =
+            let range = Range.of_loc loc in
+            let command = Command.create ~title:typ ~command:"" () in
+            CodeLens.create ~range ~command ()
+          in
+          info :: children
+      in
+      let lenses =
+        Document.Merlin.successful_results ~name:"code lens" configured
+        |> List.concat_map ~f:(fun (configuration, outline) ->
+          List.concat_map ~f:symbol_info_of_outline_item outline
+          |> List.map ~f:(fun lens -> configuration, lens))
+      in
+      let groups = Merlin_config.group_values lenses in
+      let all_configurations = Merlin_config.configuration_list configurations in
+      List.map groups ~f:(fun (lens, contributors) ->
+        if List.length contributors = List.length all_configurations
+        then lens
+        else (
+          let labels = Merlin_config.labels contributors in
+          let command =
+            Option.map lens.CodeLens.command ~f:(fun command ->
+              { command with title = command.title ^ " (" ^ labels ^ ")" })
+          in
+          { lens with command }))
 ;;
 
 let selection_range
