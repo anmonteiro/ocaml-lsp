@@ -47,8 +47,9 @@ jobs:
           opam pin add --no-action --yes merlin-lib.5.8.0+editor-mode "$source"
           opam pin add --no-action --yes ocaml-index.5.8.0+editor-mode "$source"
 
+      # The RPC test server uses Dune_rpc.Private APIs that changed in 3.25.
       - name: Build and install dependencies
-        run: opam install .
+        run: opam install . dune-rpc.3.24.2
 
       # The Makefile explains why we don't use --with-test.
       - name: Install test dependencies
