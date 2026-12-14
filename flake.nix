@@ -235,10 +235,6 @@
           ];
         pkgs = makeNixpkgs "ocamlPackages_5_5" inputs.merlin;
         localPackages = makeLocalPackages pkgs;
-        checkPkgs = pkgsWithoutOverlays.appendOverlays [
-          (ocamlVersionOverlay "ocamlPackages_5_5")
-        ];
-        checkPackages = makeLocalPackages checkPkgs;
         devShell =
           localPackages: nixpkgs:
           nixpkgs.mkShell {
@@ -276,15 +272,15 @@
             ];
           };
 
-          check = checkPkgs.mkShell {
-            inputsFrom = builtins.attrValues checkPackages;
-            buildInputs = with checkPkgs.ocamlPackages; [
+          check = pkgs.mkShell {
+            inputsFrom = builtins.attrValues localPackages;
+            buildInputs = with pkgs.ocamlPackages; [
               dune_3
               base_quickcheck
               ppx_expect
               ppx_sexp_conv
               ocaml-index
-              (ocamlformat checkPkgs)
+              (ocamlformat pkgs)
             ];
             # Keep Dune RPC Unix socket paths below the platform limit.
             shellHook = ''
