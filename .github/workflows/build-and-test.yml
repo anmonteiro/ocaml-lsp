@@ -39,6 +39,14 @@ jobs:
         with:
           ocaml-compiler: "5.5"
 
+      - name: Pin the editor build of Merlin
+        shell: bash
+        run: |
+          rev=$(jq -er '.nodes.merlin.locked.rev' flake.lock)
+          source="git+https://github.com/anmonteiro/merlin.git#$rev"
+          opam pin add --no-action --yes merlin-lib.5.8.0+editor-mode "$source"
+          opam pin add --no-action --yes ocaml-index.5.8.0+editor-mode "$source"
+
       - name: Build and install dependencies
         run: opam install .
 
