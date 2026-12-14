@@ -256,7 +256,7 @@ let temp_dir ?temp_dir prefix =
     | Some dir -> dir
     | None ->
       let dir = Filename.get_temp_dir_name () in
-      if String.length dir > 40 then Unix.realpath "/tmp" else dir
+      Unix.realpath (if String.length dir > 40 then "/tmp" else dir)
   in
   let dir = Filename.temp_file ~temp_dir prefix "" in
   Sys.remove dir;
