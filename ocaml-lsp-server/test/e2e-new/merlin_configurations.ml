@@ -52,6 +52,15 @@ let print_error request =
 
 let source = "let value = 1"
 
+let completion_items = function
+  | None -> []
+  | Some (`CompletionList { CompletionList.items; _ } | `List items) -> items
+;;
+
+let has_completion items label =
+  List.exists items ~f:(fun (item : CompletionItem.t) -> String.equal item.label label)
+;;
+
 let rec wait_for_preprocess_mode path mode =
   let found =
     Sys.file_exists path
@@ -286,6 +295,124 @@ let%expect_test "generated diagnostic locations are not clamped to the source" =
    Printf.printf "generated location retained: %b\n" generated_location_retained;
    Test.exit_client client);
   [%expect {| generated location retained: true |}]
+;;
+
+let%expect_test "completion intersects modes and honors comment suppression" =
+  let source = "let shared = 1\nlet MODE_NAME = 2\nlet _ = \nOCAML_ON List. OCAML_OFF" in
+  Helpers.test ~extra_env:(extra_env "preprocessed") source (fun client ->
+    let textDocument = TextDocumentIdentifier.create ~uri:Helpers.uri in
+    let* response =
+      Client.request
+        client
+        (TextDocumentCompletion
+           (CompletionParams.create
+              ~textDocument
+              ~position:(Position.create ~line:2 ~character:8)
+              ()))
+    in
+    let items = completion_items response in
+    Printf.printf "shared: %b\n" (has_completion items "shared");
+    Printf.printf "ocaml-only: %b\n" (has_completion items "ocamlOnly");
+    Printf.printf "melange-only: %b\n" (has_completion items "melanOnly");
+    let context =
+      CompletionContext.create
+        ~triggerKind:CompletionTriggerKind.TriggerCharacter
+        ~triggerCharacter:"."
+        ()
+    in
+    let+ response =
+      Client.request
+        client
+        (TextDocumentCompletion
+           (CompletionParams.create
+              ~textDocument
+              ~position:(Position.create ~line:3 ~character:14)
+              ~context
+              ()))
+    in
+    Printf.printf "suppressed: %b\n" (Option.is_none response));
+  [%expect
+    {|
+    shared: true
+    ocaml-only: false
+    melange-only: false
+    suppressed: true
+    |}]
+;;
+
+let%expect_test "completion intersects whole-call snippets across modes" =
+  let source =
+    "type t = Shared of int\n\
+     let shared_call ~a ~b = a + b\n\
+     let MODE_NAME ~a ~b = a + b\n\
+     let divergent ~a ~b = MODE_LAMBDA________________\n\
+     let _ = "
+  in
+  let capabilities =
+    let resolveSupport =
+      ClientCompletionItemResolveOptions.create ~properties:[ "documentation" ]
+    in
+    let completionItem =
+      ClientCompletionItemOptions.create ~snippetSupport:true ~resolveSupport ()
+    in
+    let completion = CompletionClientCapabilities.create ~completionItem () in
+    let textDocument = TextDocumentClientCapabilities.create ~completion () in
+    ClientCapabilities.create ~textDocument ()
+  in
+  Helpers.test ~capabilities ~extra_env:(extra_env "preprocessed") source (fun client ->
+    let+ response =
+      Completion.request_completions client (Position.create ~line:4 ~character:8)
+    in
+    let items = completion_items response in
+    List.iter
+      [ "shared_call (call)"
+      ; "Shared (call)"
+      ; "ocamlOnly (call)"
+      ; "melanOnly (call)"
+      ; "divergent"
+      ; "divergent (call)"
+      ]
+      ~f:(fun label -> Printf.printf "%s: %b\n" label (has_completion items label));
+    let call =
+      List.find_exn items ~f:(fun (item : CompletionItem.t) ->
+        String.equal item.label "shared_call (call)")
+    in
+    Printf.printf "snippet: %b\n" (call.insertTextFormat = Some InsertTextFormat.Snippet);
+    Printf.printf "resolve data: %b\n" (Option.is_some call.data));
+  [%expect
+    {|
+    shared_call (call): true
+    Shared (call): true
+    ocamlOnly (call): false
+    melanOnly (call): false
+    divergent: true
+    divergent (call): false
+    snippet: true
+    resolve data: false
+    |}]
+;;
+
+let%expect_test "completion uses the declared default as its primary configuration" =
+  let source = "let value = MODE_EXPR\nlet _ = val" in
+  Helpers.test ~extra_env:(extra_env "reversed-preprocessed") source (fun client ->
+    let textDocument = TextDocumentIdentifier.create ~uri:Helpers.uri in
+    let+ response =
+      Client.request
+        client
+        (TextDocumentCompletion
+           (CompletionParams.create
+              ~textDocument
+              ~position:(Position.create ~line:1 ~character:11)
+              ()))
+    in
+    let item =
+      completion_items response
+      |> List.find ~f:(fun (item : CompletionItem.t) -> String.equal item.label "value")
+      |> Option.value_exn
+    in
+    let detail = Option.value item.detail ~default:"" in
+    Printf.printf "default detail first: %b\n" (String.is_prefix detail ~prefix:"OCaml:"));
+  [%expect {| default detail first: true |}]
 ;;
 
 let%expect_test "hover preserves divergent mode results" =
