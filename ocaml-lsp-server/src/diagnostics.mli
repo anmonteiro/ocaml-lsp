@@ -3,6 +3,16 @@ open Import
 val ocamllsp_source : string
 val dune_source : string
 
+module Provenance : sig
+  type classification =
+    [ `External
+    | `Malformed
+    | `Modes of string list
+    ]
+
+  val classify : Diagnostic.t -> classification
+end
+
 type t
 
 val create
