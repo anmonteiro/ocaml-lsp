@@ -255,7 +255,7 @@ let temp_dir ?temp_dir prefix =
     match temp_dir with
     | Some dir -> dir
     | None ->
-      let dir = Filename.get_temp_dir_name () in
+      let dir = Unix.realpath (Filename.get_temp_dir_name ()) in
       if String.length dir > 40 then Unix.realpath "/tmp" else dir
   in
   let dir = Filename.temp_file ~temp_dir prefix "" in
