@@ -250,6 +250,7 @@ module Tokens : sig
     -> unit
 
   val yojson_of_t : t -> Yojson.Safe.t
+  val intersection : t list -> t
   val encode : t -> config -> int array
 end = struct
   type token =
@@ -319,6 +320,23 @@ end = struct
   ;;
 
   let yojson_of_t t = Json.Conv.yojson_of_list yojson_of_token (List.rev t.tokens)
+
+  let intersection = function
+    | [] -> create ()
+    | [ tokens ] -> tokens
+    | first :: rest ->
+      let indexes =
+        List.map rest ~f:(fun { tokens } ->
+          let index = Hashtbl.Poly.create ~size:(List.length tokens) () in
+          List.iter tokens ~f:(fun token -> Hashtbl.set index ~key:token ~data:());
+          index)
+      in
+      let tokens =
+        List.filter first.tokens ~f:(fun token ->
+          List.for_all indexes ~f:(fun index -> Hashtbl.mem index token))
+      in
+      { tokens }
+  ;;
 
   let encode (t : t) (config : config) : int array =
     (* The parsetree traversal does not always visit nodes in source order. This
@@ -443,6 +461,7 @@ end
 (** To traverse OCaml parsetree and produce semantic tokens. *)
 module Parsetree_fold (M : sig
     val source : string
+    val is_source : Loc.t -> bool
     val typedtree_locations : Typedtree_locations.t
   end) : sig
   val apply : Mreader.parsetree -> Tokens.t
@@ -457,7 +476,7 @@ end = struct
   ;;
 
   let add_token loc token_type token_modifiers =
-    Tokens.append_token tokens loc token_type token_modifiers
+    if M.is_source loc then Tokens.append_token tokens loc token_type token_modifiers
   ;;
 
   let add_token' pos ~length token_type token_modifiers =
@@ -1199,20 +1218,49 @@ let gen_new_id =
     string_of_int x
 ;;
 
-let compute_tokens doc =
-  let+ parsetree, source, typedtree_locations =
-    Document.Merlin.with_pipeline_exn ~name:"semantic highlighting" doc (fun p ->
-      let typedtree_locations =
-        Mpipeline.typer_result p |> Mtyper.get_typedtree |> Typedtree_locations.collect
-      in
-      Mpipeline.reader_parsetree p, Mpipeline.input_source p, typedtree_locations)
+let compute_tokens_in_pipeline pipeline =
+  let parsetree = Mpipeline.reader_parsetree pipeline in
+  let source = Mpipeline.input_source pipeline in
+  let typedtree_locations =
+    Mpipeline.typer_result pipeline |> Mtyper.get_typedtree |> Typedtree_locations.collect
   in
   let module Fold = Parsetree_fold (struct
       let source = Msource.text source
+      let is_source = Source_path.is_source_location pipeline
       let typedtree_locations = typedtree_locations
     end)
   in
   Fold.apply parsetree
+;;
+
+let compute_primary_tokens doc =
+  let* { Document.Merlin.configurations; _ } =
+    Document.Merlin.configuration_context_exn doc
+  in
+  let configuration = Merlin_config.primary configurations in
+  let doc =
+    Document.Merlin.to_doc doc
+    |> (fun doc -> Document.with_merlin_configuration doc configuration)
+    |> Document.merlin_exn
+  in
+  Document.Merlin.with_pipeline_exn ~name:"semantic highlighting" doc (fun pipeline ->
+    compute_tokens_in_pipeline pipeline)
+;;
+
+let compute_tokens doc =
+  let* { Document.Merlin.configurations; _ } =
+    Document.Merlin.configuration_context_exn doc
+  in
+  let+ results =
+    Document.Merlin.with_configurations
+      ~name:"semantic highlighting"
+      doc
+      ~configurations
+      (fun _ pipeline -> compute_tokens_in_pipeline pipeline)
+  in
+  match Document.Merlin.all_results ~name:"Semantic tokens" results with
+  | Ok tokens -> List.map tokens ~f:snd |> Tokens.intersection
+  | Error error -> Jsonrpc.Response.Error.raise error
 ;;
 
 let compute_encoded_tokens config doc =
@@ -1255,7 +1303,7 @@ module Debug = struct
                 ~message:"expected a merlin document"
                 ()
          | `Merlin merlin ->
-           let+ tokens = compute_tokens merlin in
+           let+ tokens = compute_primary_tokens merlin in
            Tokens.yojson_of_t tokens))
   ;;
 end
@@ -1372,14 +1420,17 @@ let on_request_full_delta
       let+ tokens = compute_encoded_tokens (client_config state) doc in
       let resultId = gen_new_id () in
       let cached_token_info =
-        Document_store.get_semantic_tokens_cache state.store params.textDocument.uri
+        Document_store.get_semantic_tokens_cache
+          state.store
+          params.textDocument.uri
+          ~resultId:params.previousResultId
       in
       Document_store.update_semantic_tokens_cache store uri ~resultId ~tokens;
       (match cached_token_info with
-       | Some cached_v when String.equal cached_v.resultId params.previousResultId ->
+       | Some cached_v ->
          let edits = find_diff ~old:cached_v.tokens ~new_:tokens in
          Some
            (`SemanticTokensDelta { SemanticTokensDelta.resultId = Some resultId; edits })
-       | Some _ | None ->
+       | None ->
          Some (`SemanticTokens { SemanticTokens.resultId = Some resultId; data = tokens })))
 ;;
